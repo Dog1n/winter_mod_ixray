@@ -1,0 +1,180 @@
+local temperature_system = {}
+
+local actor = nil
+local current_temperature = 0
+local current_period = "день"
+local current_weather = "неизвестно"
+
+local weather_timer = 0
+local display_timer = 0
+
+-- Обновляем погоду чаще, чем показываем температуру.
+local WEATHER_UPDATE_INTERVAL = 10 -- секунд
+local DISPLAY_INTERVAL = 60       -- секунд
+
+-- Базовая температура по времени суток.
+-- Значения между точками плавно интерполируются.
+local temperature_by_hour = {
+    { hour = 0,  temp = -4 },
+    { hour = 5,  temp = -1 },
+    { hour = 8,  temp =  3 },
+    { hour = 13, temp = 10 },
+    { hour = 17, temp =  6 },
+    { hour = 20, temp =  0 },
+    { hour = 24, temp = -4 }
+}
+
+-- Поправки к температуре по типу погоды.
+local weather_modifiers = {
+    clear    =  2,
+    cloudy   = -2,
+    fog      = -3,
+    rain     = -5,
+    snow     = -8,
+    unknown  =  0
+}
+
+-- Попробовать получить имя текущего погодного пресета.
+local function get_weather_name()
+    if level == nil or type(level.get_weather) ~= "function" then
+        return nil
+    end
+
+    local ok, result = pcall(function()
+        return level.get_weather()
+    end)
+
+    if ok and result ~= nil then
+        return string.lower(tostring(result))
+    end
+
+    return nil
+end
+
+-- Преобразовать имя пресета в один из типов погоды выше.
+local function classify_weather(raw_weather)
+    if raw_weather == nil then
+        return "unknown"
+    end
+
+    local name = string.lower(tostring(raw_weather))
+
+    -- Порядок важен: сначала проверяем более специфичные типы.
+    if string.find(name, "snow", 1, true) then
+        return "snow"
+    elseif string.find(name, "rain", 1, true)
+        or string.find(name, "storm", 1, true) then
+        return "rain"
+    elseif string.find(name, "fog", 1, true)
+        or string.find(name, "mist", 1, true) then
+        return "fog"
+    elseif string.find(name, "cloud", 1, true)
+        or string.find(name, "overcast", 1, true) then
+        return "cloudy"
+    elseif string.find(name, "clear", 1, true)
+        or string.find(name, "sun", 1, true) then
+        return "clear"
+    end
+
+    return "unknown"
+end
+
+local function get_period(hour)
+    if hour >= 5 and hour < 10 then
+        return "утро"
+    elseif hour >= 10 and hour < 18 then
+        return "день"
+    else
+        return "ночь"
+    end
+end
+
+local function get_base_temperature(hour)
+    for i = 1, #temperature_by_hour - 1 do
+        local left = temperature_by_hour[i]
+        local right = temperature_by_hour[i + 1]
+
+        if hour >= left.hour and hour <= right.hour then
+            local fraction = (hour - left.hour) / (right.hour - left.hour)
+            return left.temp + (right.temp - left.temp) * fraction
+        end
+    end
+
+    return temperature_by_hour[1].temp
+end
+
+local function refresh_temperature()
+    local hour = level.get_time_hours()
+    local minute = level.get_time_minutes()
+    local time_of_day = hour + minute / 60
+
+    current_period = get_period(hour)
+
+    local base = get_base_temperature(time_of_day)
+    local weather_name = get_weather_name()
+    local weather_type = classify_weather(weather_name)
+
+    current_weather = weather_type
+    current_temperature = base + (weather_modifiers[weather_type] or 0)
+end
+
+local function show_temperature()
+    if actor == nil or news_manager == nil then
+        return
+    end
+
+    local weather_names = {
+        clear = "ясно",
+        cloudy = "пасмурно",
+        fog = "туман",
+        rain = "дождь",
+        snow = "снег",
+        unknown = "погода не определена"
+    }
+
+    local message = string.format(
+        "Температура: %.1f °C | %s, %s",
+        current_temperature,
+        current_period,
+        weather_names[current_weather] or "погода не определена"
+    )
+
+    -- Если в вашей сборке отличается сигнатура send_tip,
+    -- замените вызов на тот, что используется в других скриптах проекта.
+    pcall(function()
+        news_manager.send_tip(actor, message, nil, nil, 5000)
+    end)
+end
+
+function temperature_system.init(actor_object)
+    actor = actor_object
+    weather_timer = 0
+    display_timer = 0
+
+    refresh_temperature()
+    show_temperature()
+end
+
+-- В CoP delta обычно передаётся в миллисекундах.
+function temperature_system.update(delta)
+    if actor == nil then
+        return
+    end
+
+    local seconds = (tonumber(delta) or 0) / 1000
+
+    weather_timer = weather_timer + seconds
+    display_timer = display_timer + seconds
+
+    if weather_timer >= WEATHER_UPDATE_INTERVAL then
+        weather_timer = 0
+        refresh_temperature()
+    end
+
+    if display_timer >= DISPLAY_INTERVAL then
+        display_timer = 0
+        show_temperature()
+    end
+end
+
+return temperature_system

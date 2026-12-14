@@ -1,0 +1,1021 @@
+--Dog1n
+local temperature_system = {}
+
+local actor = nil
+local current_temperature = 0
+local current_period = "День"
+local current_weather = "неизвестно"
+-- local temperature_hud_static = nil
+
+local weather_timer = 0
+local display_timer = 0
+
+local freeze_percent = 0
+local freeze_update_timer = 0
+local freeze_hud_timer = 0
+local last_freeze_message = nil
+
+local freeze_debug_timer = 0
+
+local FREEZE_HUD_INTERVAL = 10 -- обновлять надпись раз в 10 секунд
+local THAW_PER_MINUTE = 1      -- оттаивание выше порога, % за минуту
+
+-- Обновляем погоду чаще, чем показываем температуру.
+local WEATHER_UPDATE_INTERVAL = 1 -- секунд
+local DISPLAY_INTERVAL = 2       -- секунд
+
+-- Базовая температура по времени суток.
+-- Значения между точками плавно интерполируются.
+local temperature_by_hour = {
+    { hour = 0,  temp = -10 },
+    { hour = 5,  temp = -7 },
+    { hour = 8,  temp =  -3 },
+    { hour = 13, temp = 4 },
+    { hour = 17, temp =  0 },
+    { hour = 20, temp =  -6 },
+    { hour = 24, temp = -10 }
+}
+--local temperature_by_hour = {
+--   { hour = 0,  temp = -4 },
+--   { hour = 5,  temp = -1 },
+--    { hour = 8,  temp =  3 },
+--    { hour = 13, temp = 10 },
+--    { hour = 17, temp =  6 },
+--    { hour = 20, temp =  0 },
+--    { hour = 24, temp = -4 }
+--}
+
+-- Поправки к температуре по типу погоды.
+local weather_modifiers = {
+    clear    =  2,
+    cloudy   = -2,
+    fog      = -3,
+    rain     = -5,
+    snow     = -8,
+    unknown  =  0
+}
+
+local function set_hud_text(static_id, text)
+    local hud = get_hud()
+    if not hud then
+        return
+    end
+
+    local static = hud:GetCustomStatic(static_id)
+    if not static then
+        hud:AddCustomStatic(static_id, true)
+        static = hud:GetCustomStatic(static_id)
+    end
+    if not static then
+        return
+    end
+
+    local wnd = static:wnd()
+    if not wnd then
+        return
+    end
+
+    local text_control = wnd:TextControl()
+    if not text_control then
+        return
+    end
+
+    text_control:SetText(text)
+    wnd:Show(true)
+end
+
+-- Попробовать получить имя текущего погодного пресета.
+local function get_weather_name()
+    if level == nil or type(level.get_weather) ~= "function" then
+        return nil
+    end
+
+    local ok, result = pcall(function()
+        return level.get_weather()
+    end)
+
+    if ok and result ~= nil then
+        return string.lower(tostring(result))
+    end
+
+    return nil
+end
+
+-- Преобразовать имя пресета в один из типов погоды выше.
+local function classify_weather(raw_weather)
+    if raw_weather == nil then
+        return "unknown"
+    end
+
+    local name = string.lower(tostring(raw_weather))
+
+    -- Порядок важен: сначала проверяем более специфичные типы.
+    if string.find(name, "snow", 1, true) then
+        return "snow"
+    elseif string.find(name, "rain", 1, true)
+        or string.find(name, "storm", 1, true) then
+        return "rain"
+    elseif string.find(name, "fog", 1, true)
+        or string.find(name, "mist", 1, true) then
+        return "fog"
+    elseif string.find(name, "cloud", 1, true)
+        or string.find(name, "overcast", 1, true) then
+        return "cloudy"
+    elseif string.find(name, "clear", 1, true)
+        or string.find(name, "sun", 1, true) then
+        return "clear"
+    end
+
+    return "unknown"
+end
+
+local function get_period(hour)
+    if hour >= 5 and hour < 10 then
+        return "Утро"
+    elseif hour >= 10 and hour < 18 then
+        return "День"
+    else
+        return "Ночь"
+    end
+end
+
+local function get_base_temperature(hour)
+    for i = 1, #temperature_by_hour - 1 do
+        local left = temperature_by_hour[i]
+        local right = temperature_by_hour[i + 1]
+
+        if hour >= left.hour and hour <= right.hour then
+            local fraction = (hour - left.hour) / (right.hour - left.hour)
+            return left.temp + (right.temp - left.temp) * fraction
+        end
+    end
+
+    return temperature_by_hour[1].temp
+end
+
+local function refresh_temperature()
+    local hour = level.get_time_hours()
+    local minute = level.get_time_minutes()
+    local time_of_day = hour + minute / 60
+
+    current_period = get_period(hour)
+
+    local base = get_base_temperature(time_of_day)
+    local weather_name = get_weather_name()
+    local weather_type = classify_weather(weather_name)
+
+    current_weather = weather_type
+    current_temperature = base + (weather_modifiers[weather_type] or 0)
+end
+
+local function show_temperature()
+    local weather_names = {
+        clear = "Ясно",
+        cloudy = "Пасмурно",
+        fog = "Туман",
+        rain = "Дождь",
+        snow = "Снег",
+        unknown = "Погода не определена"
+    }
+
+    local temperature_text = string.format(
+        "Температура: %.1f °C",
+        current_temperature or 0
+    )
+	local weather_text = string.format(
+		"Погода: %s | %s",
+		weather_names[current_weather or "unknown"] or "Погода не определена",
+		current_period or "день"
+	)
+
+--    local weather_text = string.format(
+--        "Погода: %s",
+--        weather_names[current_weather or "unknown"] or "Погода не определена"
+--    )
+
+    set_hud_text("ui_temperature", temperature_text)
+    set_hud_text("ui_weather", weather_text)
+end
+
+function temperature_system.init(actor_object)
+    actor = actor_object
+    weather_timer = 0
+    display_timer = 0
+
+    refresh_temperature()
+    show_temperature()
+end
+--Замерзание
+local function get_outfit_section()
+    if not db or not db.actor then
+        return "", "db.actor недоступен"
+    end
+
+    local outfit = db.actor:item_in_slot(7)
+    if not outfit then
+        return "", "костюм в слоте 7 не найден"
+    end
+
+    return string.lower(tostring(outfit:section())), ""
+end
+
+local function get_freeze_parameters()
+    local section, error_text = get_outfit_section()
+
+    if section == "stalker_outfit" then
+        return -10, 0.50, section, error_text
+    elseif section == "bandit_outfit" then
+        return 0, 0.70, section, error_text
+    end
+
+    return 5, 1.00, section, error_text
+end
+
+local function get_freeze_message()
+    if freeze_percent >= 100 then
+        return "Кажется, у меня обморожение"
+    elseif freeze_percent >= 70 then
+        return "Я уже не чувствую ног"
+    elseif freeze_percent >= 50 then
+        return "Замерзаю"
+    elseif freeze_percent >= 25 then
+        return "Прохладно как-то..."
+    end
+
+    return ""
+end
+
+local function update_freezing(delta)
+    if not actor then
+        return
+    end
+
+    local seconds = (tonumber(delta) or 0) / 1000
+    if seconds <= 0 then
+        return
+    end
+
+    local threshold, outfit_multiplier, outfit_section, outfit_error =
+    get_freeze_parameters()
+    local temperature = tonumber(current_temperature) or 0
+
+    if temperature <= threshold then
+        -- На пороге экипировки: 1% в минуту.
+        -- При -30 °C и ниже: 20% в минуту.
+        local cold_range = math.max(1, threshold + 30)
+        local cold_fraction = (threshold - temperature) / cold_range
+
+        if cold_fraction < 0 then
+            cold_fraction = 0
+        elseif cold_fraction > 1 then
+            cold_fraction = 1
+        end
+
+        local rate_per_minute = 1 + 19 * cold_fraction
+        rate_per_minute = rate_per_minute * outfit_multiplier
+
+        freeze_percent = freeze_percent + rate_per_minute * seconds / 60
+    else
+        -- Выше порога персонаж постепенно оттаивает.
+        freeze_percent = freeze_percent - THAW_PER_MINUTE * seconds / 60
+    end
+
+    if freeze_percent < 0 then
+        freeze_percent = 0
+    elseif freeze_percent > 100 then
+        freeze_percent = 100
+    end
+	
+	freeze_debug_timer = freeze_debug_timer + seconds
+
+	if freeze_debug_timer >= 1 then
+    freeze_debug_timer = 0
+
+    set_hud_text(
+        "ui_freezing_debug",
+        string.format(
+            "Замерзание: %.1f%% | костюм: %s | порог: %.1f | множитель: %.2f | %s",
+            freeze_percent,
+            outfit_section ~= "" and outfit_section or "не найден",
+            threshold,
+            outfit_multiplier,
+            outfit_error
+        )
+    )
+	end
+	
+    -- При 70% постепенно отнимаем выносливость.
+    -- При 100% дополнительно отнимаем здоровье.
+    if freeze_percent >= 70 then
+        actor:restore_power(-0.01 * seconds / 60)
+    end
+
+    if freeze_percent >= 100 then
+        actor:restore_health(-0.005 * seconds / 60)
+    end
+
+    -- Обновляем HUD периодически, а также сразу при смене сообщения.
+    freeze_hud_timer = freeze_hud_timer + seconds
+    local message = get_freeze_message()
+
+    if message ~= last_freeze_message
+        or freeze_hud_timer >= FREEZE_HUD_INTERVAL then
+
+        freeze_hud_timer = 0
+        last_freeze_message = message
+
+        if message ~= "" then
+            set_hud_text("ui_freezing", message)
+        else
+            set_hud_text("ui_freezing", "")
+        end
+    end
+end
+-- END замерзание
+-- В CoP delta обычно передаётся в миллисекундах.
+function temperature_system.update(delta)
+    if actor == nil then
+        return
+    end
+
+    local seconds = (tonumber(delta) or 0) / 1000
+
+    weather_timer = weather_timer + seconds
+    display_timer = display_timer + seconds
+
+    if weather_timer >= WEATHER_UPDATE_INTERVAL then
+        weather_timer = 0
+        refresh_temperature()
+    end
+
+    if display_timer >= DISPLAY_INTERVAL then
+        display_timer = 0
+        show_temperature()
+    end
+	update_freezing(delta) --Замерзание
+end
+
+function temperature_system.save(packet)
+    packet:w_float(freeze_percent or 0)
+end
+
+function temperature_system.load(packet)
+    local value = packet:r_float()
+
+    freeze_percent = tonumber(value) or 0
+
+    -- Ограничиваем значение допустимым диапазоном.
+    if freeze_percent < 0 then
+        freeze_percent = 0
+    elseif freeze_percent > 100 then
+        freeze_percent = 100
+    end
+
+    -- Заставляем HUD обновить сообщение после загрузки.
+    last_freeze_message = nil
+    freeze_hud_timer = 0
+end
+
+function temperature_system.on_item_use(item)
+    if not item then
+        return
+    end
+
+    local section = item:section()
+    local reduction = 0
+
+    if section == "vodka" then
+        reduction = 5
+    elseif section == "bread" then
+        reduction = 10
+    elseif section == "kolbasa" then
+        reduction = 15
+    else
+        return -- остальные предметы не влияют на замерзание
+    end
+
+    freeze_percent = math.max(0, (tonumber(freeze_percent) or 0) - reduction)
+
+    -- Попросить существующий код обновления замерзания
+    -- обновить текст HUD при ближайшем обновлении.
+    last_freeze_message = nil
+    freeze_hud_timer = FREEZE_HUD_INTERVAL
+end
+
+--END Dog1n
+
+function init    (obj)
+				xr_motivator.AddToMotivator(obj)
+end
+
+function actor_init    (npc)
+				npc:bind_object(actor_binder(npc))
+end
+
+local game_difficulty_by_num = {
+				[0] = "gd_novice",
+				[1] = "gd_stalker",
+				[2] = "gd_veteran",
+				[3] = "gd_master"
+				}
+
+local weapon_hide = {}
+local primary_objects_filled = false
+----------------------------------------------------------------------------------------------------------------------
+class "actor_binder" (object_binder)
+----------------------------------------------------------------------------------------------------------------------
+function actor_binder:__init (obj) super(obj)
+	self.bCheckStart = false
+	self.weather_manager = level_weathers.get_weather_manager()
+	self.surge_manager = surge_manager.get_surge_manager()
+	--self.actor_detector = xr_detector.actor_detector()
+	self.last_level_name = nil
+	self.deimos_intensity = nil
+--	self.actor_weapon_on_start = true
+	self.loaded_active_slot = 3
+	self.loaded_slot_applied = false
+	self.last_detective_achievement_spawn_time 	= nil
+	self.last_mutant_hunter_achievement_spawn_time	= nil
+end
+----------------------------------------------------------------------------------------------------------------------
+function actor_binder:net_spawn(data)
+--	printf("actor net spawn")
+	level.show_indicators()
+	self.bCheckStart = true
+	self.weapon_hide = false -- спрятано или нет оружие при разговоре.
+	self.weapon_hide_in_dialog = false
+	weapon_hide = {} -- устанавливаем глобальный дефолтовый флаг.
+	if object_binder.net_spawn(self,data) == false then
+		return false
+	end
+	db.add_actor(self.object)
+	db.actor.deimos_intensity = self.deimos_intensity
+	self.deimos_intensity = nil
+	if self.st.disable_input_time == nil then
+		level.enable_input()
+	end
+	xr_s.on_game_load()                                    --' Distemper 03.2008 --
+	self.weather_manager:reset()
+	--' Загружаем настройки дропа
+	death_manager.init_drop_settings()
+	--'Устанавливаем ссылку на таскменеджер
+	self.task_manager = task_manager.get_task_manager()
+	self.spawn_frame = device().frame
+	self.already_jumped = false
+	-- self.loaded = false
+	benchmark.main()							          --' Distemper 06.2008 --
+	return true
+end
+
+----------------------------------------------------------------------------------------------------------------------
+function actor_binder:net_destroy()
+	xr_sound.stop_sounds_by_id(self.object:id())
+	local board_factions = sim_board.get_sim_board().players
+	if(board_factions) then
+			for k,v in pairs (board_factions) do
+					xr_sound.stop_sounds_by_id(v.id)
+			end
+	end
+	if(actor_stats.remove_from_ranking~=nil)then
+		actor_stats.remove_from_ranking(self.object:id())
+	end
+	level.show_weapon(true)
+	db.del_actor(self.object)
+
+	self.object:set_callback(callback.inventory_info, nil)
+	self.object:set_callback(callback.article_info, nil)
+	self.object:set_callback(callback.on_item_take, nil)
+	self.object:set_callback(callback.on_item_drop, nil)
+	self.object:set_callback(callback.task_state, nil)
+	self.object:set_callback(callback.level_border_enter, nil)
+	self.object:set_callback(callback.level_border_exit, nil)
+	self.object:set_callback(callback.take_item_from_box, nil)
+	self.object:set_callback(callback.use_object, nil)
+	-- IX-Ray 
+	self.object:set_callback(callback.actor_before_death, nil)
+    -- END IX-Ray
+
+	log("--------->"..tostring(_G.amb_vol))
+	log("--------->"..tostring(_G.mus_vol))
+	if(_G.amb_vol~=0) then
+		get_console():execute("snd_volume_eff "..tostring(_G.amb_vol))
+		_G.amb_vol = 0
+	end
+	if(_G.mus_vol~=0) then
+	    get_console():execute("snd_volume_music "..tostring(_G.mus_vol))
+		_G.mus_vol = 0
+	end
+	if sr_psy_antenna.psy_antenna then
+		sr_psy_antenna.psy_antenna:destroy()
+		sr_psy_antenna.psy_antenna = false
+	end
+	xrs_dyn_music.finish_theme()
+	xr_s.on_actor_destroy()
+	object_binder.net_destroy(self)
+end
+----------------------------------------------------------------------------------------------------------------------
+function actor_binder:reinit()
+	object_binder.reinit(self)
+	local npc_id = self.object:id()
+	db.storage[npc_id] = { }
+	self.st = db.storage[npc_id]
+	self.st.pstor = nil
+
+	self.object:set_callback(callback.inventory_info, self.info_callback, self)
+	self.object:set_callback(callback.on_item_take, self.on_item_take, self)
+	self.object:set_callback(callback.on_item_drop, self.on_item_drop, self)
+	self.object:set_callback(callback.trade_sell_buy_item, self.on_trade, self) -- for game stats
+	self.object:set_callback(callback.task_state, self.task_callback, self)
+	self.object:set_callback(callback.take_item_from_box, self.take_item_from_box, self)
+	self.object:set_callback(callback.use_object, self.use_inventory_item, self)
+	-- IX-Ray 
+	self.object:set_callback(callback.actor_before_death, self.on_actor_before_death, self)
+    -- END IX-Ray 
+	-- Dog1n 
+	temperature_system.init(self.object)
+	--self.object:set_callback(callback.on_item_use, self.on_item_use, self)
+	-- END Dog1n 
+end
+
+-- IX-Ray 
+-- actor before death callback
+-- IMPORTANT: if you wish to kill actor you need to call db.actor:kill(level.object_by_id(whoID), true) in actor_before_death callback, to ensure all objects are properly destroyed.
+function actor_binder:on_actor_before_death(whoID)
+	local killer = level.object_by_id(whoID) or db.actor
+	db.actor:kill(killer, true)
+end
+-- END IX-Ray 
+----------------------------------------------------------------------------------------------------------------------
+function actor_binder:take_item_from_box(box, item)
+	local box_name = box:name()
+end
+
+----------------------------------------------------------------------------------------------------------------------
+function actor_binder:info_callback(npc, info_id)
+	printf("*INFO*: npc='%s' id='%s'", npc:name(), info_id)
+	--' Сюжет
+	-- Отметки на карте
+end
+----------------------------------------------------------------------------------------------------------------------
+function actor_binder:on_trade (item, sell_bye, money)
+	if sell_bye == true then
+		 game_stats.money_trade_update (money)
+	else
+		 game_stats.money_trade_update (-money)
+	end
+end
+----------------------------------------------------------------------------------------------------------------------
+function actor_binder:article_callback(npc, group, name)
+end
+----------------------------------------------------------------------------------------------------------------------
+function actor_binder:on_item_take (obj)
+	printf("on_item_take [%s]", obj:name())
+	if isArtefact(obj) then
+		local anomal_zone = bind_anomaly_zone.parent_zones_by_artefact_id[obj:id()]
+		if anomal_zone ~= nil then
+			anomal_zone:on_artefact_take(obj)
+		else
+			bind_anomaly_zone.artefact_ways_by_id[obj:id()] = nil
+		end
+		local artefact = obj:get_artefact()
+		artefact:FollowByPath("NULL",0,vector():set(500,500,500))
+		xr_statistic.inc_founded_artefacts_counter(obj:id())
+--[[
+		local s_art = alife():object(obj:id())
+		if(s_art) then
+			xr_statistic.inc_founded_artefacts_counter(s_art:section_name())
+		else
+			xr_statistic.inc_founded_artefacts_counter()
+		end
+]]
+	end
+	treasure_manager.get_treasure_manager():on_item_take(obj:id())
+end
+----------------------------------------------------------------------------------------------------------------------
+-- Dog1n
+--function actor_binder:on_item_use(item)
+--    temperature_system.on_item_use(item)
+--end
+-- END Dog1n
+
+
+function actor_binder:on_item_drop (obj)
+end
+
+function actor_binder:use_inventory_item(obj)
+	if(obj) then
+		local s_obj = alife():object(obj:id())
+		if(s_obj) and (s_obj:section_name()=="drug_anabiotic") then
+			xr_effects.disable_ui_only(db.actor, nil)
+			level.add_cam_effector("camera_effects\\surge_02.anm", 10, false, "bind_stalker.anabiotic_callback")
+			level.add_pp_effector("surge_fade.ppe", 11, false)
+			give_info("anabiotic_in_process")
+			_G.mus_vol = get_console():get_float("snd_volume_music")
+			_G.amb_vol = get_console():get_float("snd_volume_eff")
+			get_console():execute("snd_volume_music 0")
+			get_console():execute("snd_volume_eff 0")
+		end
+	end
+end
+
+function anabiotic_callback()
+	level.add_cam_effector("camera_effects\\surge_01.anm", 10, false, "bind_stalker.anabiotic_callback2")
+	local rnd = math.random(35,45)
+	local m = surge_manager.get_surge_manager()
+	if(m.started) then
+		local tf = level.get_time_factor()
+		local diff_sec = math.ceil(game.get_game_time():diffSec(m.inited_time)/tf)
+			if(rnd>(m.surge_time-diff_sec)*tf/60) then
+			m.time_forwarded = true
+			m.ui_disabled = true
+			m:kill_all_unhided()
+			m:end_surge()
+		end
+	end
+	level.change_game_time(0,0,rnd)
+	level_weathers.get_weather_manager():forced_weather_change()
+	printf("anabiotic_callback: time forwarded on [%d]", rnd)
+end
+
+function anabiotic_callback2()
+	xr_effects.enable_ui(db.actor, nil)
+    get_console():execute("snd_volume_music "..tostring(_G.mus_vol))
+	get_console():execute("snd_volume_eff "..tostring(_G.amb_vol))
+	_G.amb_vol = 0
+	_G.mus_vol = 0
+	disable_info("anabiotic_in_process")
+end
+----------------------------------------------------------------------------------------------------------------------
+
+function actor_binder:task_callback(_task, _state)
+	if _state ~= task.fail then
+		if _state == task.completed then
+			news_manager.send_task(db.actor, "complete", _task)
+		else
+			news_manager.send_task(db.actor, "new", _task)
+		end
+	end
+	task_manager.task_callback(_task, _state)
+end
+
+----------------------------------------------------------------------------------------------------------------------
+
+function actor_binder:update(delta)
+	object_binder.update(self, delta)
+
+	if string.find(command_line(), "-designer") then
+		return
+	end
+
+	if self.already_jumped==false and jump_level.need_jump==true and (device().frame > self.spawn_frame+2000) then
+		jump_level.try_to_jump()
+		self.already_jumped = true
+		return
+	end
+
+	-- Вызов апдейта переноса игрока проводником
+	if travel_func ~= nil then
+		travel_func()
+	end
+
+	-- DEBUG slowdown
+	--slowdown.update()
+	local time = time_global()
+	game_stats.update (delta, self.object)
+	-- апдейт погоды
+	self.weather_manager:update()
+
+	self:check_detective_achievement()
+	self:check_mutant_hunter_achievement()
+
+	--' Апдейт саундменеджера
+	xr_sound.update(self.object:id())
+
+	-- Обновление отключения ввода с клавиатуры.
+	if self.st.disable_input_time ~= nil and
+		game.get_game_time():diffSec(self.st.disable_input_time) >= self.st.disable_input_idle
+		then
+		level.enable_input()
+		self.st.disable_input_time = nil
+	end
+
+	-- Апдейт прятание оружия игрока во время диалога
+	if self.object:is_talking() then
+		if self.weapon_hide_in_dialog == false then
+			self.object:hide_weapon()
+			printf("hiding weapon!!!")
+			self.weapon_hide_in_dialog = true
+		end
+	else
+		if self.weapon_hide_in_dialog == true then
+			printf("restoring weapon!!!")
+			self.object:restore_weapon()
+			self.weapon_hide_in_dialog = false
+		end
+	end
+	-- Апдейт прятание оружия игрока в зоне sr_no_weapon
+	if check_for_weapon_hide_by_zones() == true then
+		if self.weapon_hide == false then
+			printf("hiding weapon!!!")
+			self.object:hide_weapon()
+			self.weapon_hide = true
+		end
+	else
+		if self.weapon_hide == true then
+			printf("restoring weapon!!!")
+			self.object:restore_weapon()
+			self.weapon_hide = false
+		end
+	end
+
+	-- обновление пси-антенны
+	if sr_psy_antenna.psy_antenna then
+		sr_psy_antenna.psy_antenna:update(delta)
+	end
+--[[
+	--' Вывод сообщения о большой радиации
+	if self.object.radiation >= 0.7 then
+		local hud = get_hud()
+		local custom_static = hud:GetCustomStatic("cs_radiation_danger")
+		if custom_static == nil then
+			hud:AddCustomStatic("cs_radiation_danger", true)
+			hud:GetCustomStatic("cs_radiation_danger"):wnd():TextControl():SetTextST("st_radiation_danger")
+		end
+	else
+		local hud = get_hud()
+		local custom_static = hud:GetCustomStatic("cs_radiation_danger")
+		if custom_static ~= nil then
+			hud:RemoveCustomStatic("cs_radiation_danger")
+		end
+	end
+]]--
+
+	if self.bCheckStart then
+		printf("SET DEFAULT INFOS")
+		if not has_alife_info("global_dialogs") then
+			self.object:give_info_portion("global_dialogs")
+		end
+		if not has_alife_info("level_changer_icons") then
+			self.object:give_info_portion("level_changer_icons")
+		end
+		self.bCheckStart = false
+
+--		if self.actor_weapon_on_start == true then
+--			db.actor:activate_slot(3)
+--			self.actor_weapon_on_start = false
+--		end
+	end
+--	device().precache_frame  == 0 and
+	if not self.loaded_slot_applied then
+		self.object:activate_slot(self.loaded_active_slot)
+		self.loaded_slot_applied = true
+	end
+	
+	xr_s.on_actor_update(delta)
+
+	if(self.surge_manager) then
+		if(self.f_surge_manager_loaded ~= true) then
+			self.surge_manager:initialize()
+			self.f_surge_manager_loaded = true
+		end
+		if(self.surge_manager.levels_respawn[level.name()]) then
+			self.surge_manager:respawn_artefacts_and_replace_anomaly_zone()
+		end
+		self.surge_manager:update()
+	end
+	-- Апдейт доступности для симуляции.
+	simulation_objects.get_sim_obj_registry():update_avaliability(alife():actor())
+
+    -- Not used
+	--if not self.loaded then 
+	--	get_console():execute("dump_infos")
+	--	self.loaded = true
+	--end
+	treasure_manager.get_treasure_manager():update()
+
+	if not(primary_objects_filled) then
+		pda.fill_primary_objects()
+		primary_objects_filled = true
+	end
+	pda.fill_sleep_zones()
+	
+	SendScriptCallback("update") -- IX-Ray
+	
+	temperature_system.update(delta) --Dog1n
+end
+----------------------------------------------------------------------------------------------------------------------
+function actor_binder:save(packet)
+	set_save_marker(packet, "save", false, "actor_binder")
+	object_binder.save(self, packet)
+	--' Сохраняем уровень сложности
+	packet:w_u8(level.get_game_difficulty())
+	--' Сохраняем данные об отключенном вводе
+	if self.st.disable_input_time == nil then
+		packet:w_bool(false)
+	else
+		packet:w_bool(true)
+		utils.w_CTime(packet, self.st.disable_input_time)
+	end
+	
+	xr_logic.pstor_save_all(self.object, packet)
+	self.weather_manager:save(packet)
+	release_body_manager.get_release_body_manager():save(packet)
+	self.surge_manager:save(packet)
+	sr_psy_antenna.save( packet )
+	packet:w_bool(sim_board.get_sim_board().simulation_started)
+
+	xr_sound.actor_save(packet)
+	packet:w_stringZ(tostring(self.last_level_name))
+	xr_statistic.save(packet)
+	treasure_manager.get_treasure_manager():save(packet)
+
+	local n = 0
+	for k,v in pairs(db.script_ids) do
+		n = n + 1
+	end
+	packet:w_u8(n)
+	for k,v in pairs (db.script_ids) do
+		packet:w_u16(k)
+		packet:w_stringZ(v)
+	end
+	task_manager.get_task_manager():save(packet)
+
+--	packet:w_bool(self.actor_weapon_on_start)
+	
+	packet:w_u8(self.object:active_slot())
+
+
+	local deimos_exist = false
+	for k,v in pairs(db.zone_by_name) do
+		if(db.storage[v:id()] and db.storage[v:id()].active_scheme=="sr_deimos") then
+			deimos_exist = true
+			packet:w_bool(true)
+			packet:w_float(db.storage[v:id()].sr_deimos.intensity)
+		end
+	end
+	if not deimos_exist then
+		packet:w_bool(false)
+	end
+
+	if self.last_detective_achievement_spawn_time == nil then
+		packet:w_bool(false)
+	else
+		packet:w_bool(true)
+		utils.w_CTime(packet, self.last_detective_achievement_spawn_time)
+	end
+	if self.last_mutant_hunter_achievement_spawn_time == nil then
+		packet:w_bool(false)
+	else
+		packet:w_bool(true)
+		utils.w_CTime(packet, self.last_mutant_hunter_achievement_spawn_time)
+	end
+	set_save_marker(packet, "save", true, "actor_binder")
+	
+	SendScriptCallback("save", packet) -- IX-Ray
+	temperature_system.save(packet) -- Dog1n
+end
+----------------------------------------------------------------------------------------------------------------------
+function actor_binder:load(reader)
+	set_save_marker(reader, "load", false, "actor_binder")
+	object_binder.load(self, reader)
+	--' Загружаем уровень сложности
+	local game_difficulty = reader:r_u8()
+	printf("load game_difficulty %s", tostring(game_difficulty))
+	get_console():execute("g_game_difficulty "..game_difficulty_by_num[game_difficulty])
+	local stored_input_time = reader:r_u8()
+	if stored_input_time == true then
+		self.st.disable_input_time = utils.r_CTime(reader)
+	end
+	
+	xr_logic.pstor_load_all(self.object, reader)
+	self.weather_manager:load(reader)
+	release_body_manager.get_release_body_manager():load(reader)
+--	self.surge_manager:initialize()
+	self.surge_manager:load(reader)
+	self.f_surge_manager_loaded = true
+	sr_psy_antenna.load(reader)
+	sim_board.get_sim_board().simulation_started = reader:r_bool()
+
+	xr_sound.actor_load(reader)
+	local n = reader:r_stringZ()
+	if(n~="nil") then
+		self.last_level_name = n
+	end
+	xr_statistic.load(reader)
+	treasure_manager.get_treasure_manager():load(reader)
+	n = reader:r_u8()
+	for i = 1,n do
+		db.script_ids[reader:r_u16()] = reader:r_stringZ()
+	end
+
+	task_manager.get_task_manager():load(reader)
+
+--	self.actor_weapon_on_start = reader:r_bool()
+	
+	self.loaded_active_slot = reader:r_u8()
+	
+	self.loaded_slot_applied = false
+
+	local b = reader:r_bool()
+	if(b) then
+		self.deimos_intensity = reader:r_float()
+	end
+
+	local stored_achievement_time = reader:r_bool()
+	if stored_achievement_time == true then
+		self.last_detective_achievement_spawn_time = utils.r_CTime(reader)
+	end
+	stored_achievement_time = reader:r_bool()
+	if stored_achievement_time == true then
+		self.last_mutant_hunter_achievement_spawn_time = utils.r_CTime(reader)
+	end
+	set_save_marker(reader, "load", true, "actor_binder")
+
+	SendScriptCallback("load", reader) -- IX-Ray
+	temperature_system.load(reader) -- Dog1n
+end
+
+--*************************************************************
+--*					Подспаун вещей в ящики					  *
+--*************************************************************
+local detective_achievement_items 		= {	"medkit",
+											"antirad",
+											"bandage"}
+
+local mutant_hunter_achievement_items	= {	"ammo_5.45x39_ap",
+											"ammo_5.56x45_ap",
+											"ammo_9x39_ap",
+											"ammo_5.56x45_ap",
+											"ammo_12x76_zhekan"}
+
+local function spawn_achivement_items(items_table, count, inv_box_story_id)
+	local inv_box = alife():object(get_story_object_id(inv_box_story_id))
+	for i = 1,count do
+		alife():create(items_table[math.random(#items_table)],
+						inv_box.position,
+						inv_box.m_level_vertex_id,
+						inv_box.m_game_vertex_id,
+						inv_box.id)
+	end
+end
+
+function actor_binder:check_detective_achievement()
+	if not has_alife_info("detective_achievement_gained") then
+		return
+	end
+	if self.last_detective_achievement_spawn_time == nil then
+		self.last_detective_achievement_spawn_time = game.get_game_time()
+	end
+	if game.get_game_time():diffSec(self.last_detective_achievement_spawn_time) > 43200 then
+		spawn_achivement_items(detective_achievement_items, 4, "zat_a2_actor_treasure")
+		xr_effects.send_tip(db.actor, nil, {"st_detective_news","got_medicine"})
+		self.last_detective_achievement_spawn_time = game.get_game_time()
+	end
+end
+
+function actor_binder:check_mutant_hunter_achievement()
+	if not has_alife_info("mutant_hunter_achievement_gained") then
+		return
+	end
+	if self.last_mutant_hunter_achievement_spawn_time == nil then
+		self.last_mutant_hunter_achievement_spawn_time = game.get_game_time()
+	end
+	if game.get_game_time():diffSec(self.last_mutant_hunter_achievement_spawn_time) > 43200 then
+		spawn_achivement_items(mutant_hunter_achievement_items, 5, "jup_b202_actor_treasure")
+		xr_effects.send_tip(db.actor, nil, {"st_mutant_hunter_news","got_ammo"})
+		self.last_mutant_hunter_achievement_spawn_time = game.get_game_time()
+	end
+
+end
+
+----------------------------------------------------------------------------------------------------------------------
+
+function check_for_weapon_hide_by_zones()
+	for k,v in pairs(weapon_hide) do
+		if v == true then
+			return true
+		end
+	end
+	return false
+end
+
+-- Weapon functions
+function hide_weapon(zone_id)
+	printf("[WEAPON_CONTROL]:hiding weapon from zone [%s] in section [%s]!!!", zone_id, db.storage[zone_id].active_section)
+	weapon_hide[zone_id] = true
+end
+
+function restore_weapon(zone_id)
+	printf("[WEAPON_CONTROL]:restoring weapon from zone [%s] in section [%s]!!!", zone_id, db.storage[zone_id].active_section)
+	weapon_hide[zone_id] = false
+end
+
+
+
+
+
+
+
+
+
+
