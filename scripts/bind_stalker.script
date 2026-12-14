@@ -5,6 +5,16 @@ local actor = nil
 local current_temperature = 0
 local current_period = "День"
 local current_weather = "неизвестно"
+local effective_temperature = 0
+
+-- Координаты костров нужно заменить на реальные координаты вашей карты.
+-- Пока список пустой, обогрева не будет.
+local heat_sources = {
+    -- Пример:
+    -- { x = 100, y = 10, z = 200, radius = 6, bonus = 15 },
+    { x = 136.22, y = -0.58, z = 185, radius = 6, bonus = 20 }, -- костер на крыше скадовска
+    --{ x = 120, y = 10, z = 215, radius = 5, bonus = 12 },	
+}
 -- local temperature_hud_static = nil
 
 local weather_timer = 0
@@ -17,23 +27,23 @@ local last_freeze_message = nil
 
 local freeze_debug_timer = 0
 
-local FREEZE_HUD_INTERVAL = 10 -- обновлять надпись раз в 10 секунд
-local THAW_PER_MINUTE = 1      -- оттаивание выше порога, % за минуту
+local FREEZE_HUD_INTERVAL = 1 -- обновлять надпись раз в 1 секунд
+local THAW_PER_MINUTE = 10      -- оттаивание выше порога, % за минуту
 
 -- Обновляем погоду чаще, чем показываем температуру.
 local WEATHER_UPDATE_INTERVAL = 1 -- секунд
-local DISPLAY_INTERVAL = 2       -- секунд
+local DISPLAY_INTERVAL = 1       -- секунд
 
 -- Базовая температура по времени суток.
 -- Значения между точками плавно интерполируются.
 local temperature_by_hour = {
-    { hour = 0,  temp = -10 },
-    { hour = 5,  temp = -7 },
-    { hour = 8,  temp =  -3 },
-    { hour = 13, temp = 4 },
-    { hour = 17, temp =  0 },
-    { hour = 20, temp =  -6 },
-    { hour = 24, temp = -10 }
+    { hour = 0,  temp = -25 },
+    { hour = 5,  temp = -22 },
+    { hour = 8,  temp =  -18 },
+    { hour = 13, temp = -11 },
+    { hour = 17, temp =  -15 },
+    { hour = 20, temp =  -21 },
+    { hour = 24, temp = -25 }
 }
 --local temperature_by_hour = {
 --   { hour = 0,  temp = -4 },
@@ -130,12 +140,12 @@ local function classify_weather(raw_weather)
 end
 
 local function get_period(hour)
-    if hour >= 5 and hour < 10 then
+    if hour >= 5 and hour < 10 then -- c 5:00 до 10:00 утро
         return "Утро"
-    elseif hour >= 10 and hour < 18 then
+    elseif hour >= 10 and hour < 18 then -- c 10:00 до 18:00 день
         return "День"
     else
-        return "Ночь"
+        return "Ночь" -- в остальное время считаем что ночь
     end
 end
 
@@ -180,7 +190,8 @@ local function show_temperature()
 
     local temperature_text = string.format(
         "Температура: %.1f °C",
-        current_temperature or 0
+        -- current_temperature or 0 температура воздуха
+		effective_temperature or current_temperature or 0 -- ощущаемая температура
     )
 	local weather_text = string.format(
 		"Погода: %s | %s",
@@ -219,30 +230,106 @@ local function get_outfit_section()
     return string.lower(tostring(outfit:section())), ""
 end
 
-local function get_freeze_parameters()
+local function get_freeze_parameters() --  настраиваем какая одежка как нас согревает
     local section, error_text = get_outfit_section()
 
     if section == "stalker_outfit" then
-        return -10, 0.50, section, error_text
+        return -10, 0.50, section, error_text -- до -10 градусов не замерзаем, а ниже -10 замерзаем на 50% медленнее чем без одежды
     elseif section == "bandit_outfit" then
-        return 0, 0.70, section, error_text
+        return 0, 0.70, section, error_text -- до 0 градусов не замерзаем, а ниже 0 замерзаем на 30% медленнее чем без одежды
     end
 
-    return 5, 1.00, section, error_text
+    return 5, 1.00, section, error_text -- базовое замерзание, если на нас нет одежды или она не настроена выше
 end
 
-local function get_freeze_message()
+local function get_freeze_message() -- сообщаем игроку о степени обморожения
     if freeze_percent >= 100 then
-        return "Кажется, у меня обморожение"
+        return "Кажется, у меня обморожение..."
     elseif freeze_percent >= 70 then
-        return "Я уже не чувствую ног"
+        return "Я уже не чувствую ног!"
     elseif freeze_percent >= 50 then
-        return "Замерзаю"
+        return "Похоже я замерзаю..."
     elseif freeze_percent >= 25 then
         return "Прохладно как-то..."
     end
 
     return ""
+end
+
+local function get_effective_temperature()
+    local air_temperature = tonumber(current_temperature) or 0
+
+    if not actor then
+        return air_temperature
+    end
+
+    local ok, result = pcall(function()
+        local actor_position = actor:position()
+        if not actor_position then
+            return air_temperature
+        end
+
+        local best_temperature = air_temperature
+
+        for _, source in ipairs(heat_sources) do
+            local radius = tonumber(source.radius) or 0
+            local bonus = tonumber(source.bonus) or 0
+
+            if radius > 0 then
+                local source_position = vector()
+                source_position:set(source.x, source.y, source.z)
+
+                local distance = actor_position:distance_to(source_position)
+                --local strength
+
+                --if distance <= 1 then
+                --    strength = 1
+                --elseif distance < radius then
+                --    strength = (radius - distance) / (radius - 1)
+                --else
+                --    strength = 0
+                --end
+				
+				local inner_radius = 3 -- расстояние при котором будет максимальная температура от костра
+
+				if distance <= math.min(inner_radius, radius) then
+					strength = 1
+				elseif distance < radius and radius > inner_radius then
+					strength = (radius - distance) / (radius - inner_radius)
+				else
+					strength = 0
+				end
+
+                if strength > 0 then
+                    -- Базовая температура у костра: +1 °C.
+                    -- Например, бонус +10 даёт целевую температуру +11 °C.
+                    local fire_temperature = 1 + bonus
+
+                    -- Плавно смешиваем температуру воздуха с температурой у костра.
+                    local local_temperature =
+                        air_temperature
+                        + (fire_temperature - air_temperature) * strength
+
+                    -- Костёр не должен охлаждать актёра, если вокруг теплее.
+                    if local_temperature > best_temperature then
+                        best_temperature = local_temperature
+                    end
+                end
+            end
+        end
+
+        return best_temperature
+    end)
+
+    if ok then
+        return result
+    end
+
+    return air_temperature
+end
+
+local function update_effective_temperature()
+    effective_temperature = get_effective_temperature()
 end
 
 local function update_freezing(delta)
@@ -254,10 +341,13 @@ local function update_freezing(delta)
     if seconds <= 0 then
         return
     end
+	
+	update_effective_temperature()
 
     local threshold, outfit_multiplier, outfit_section, outfit_error =
     get_freeze_parameters()
-    local temperature = tonumber(current_temperature) or 0
+    -- local temperature = tonumber(current_temperature) or 0 --
+	local temperature = tonumber(effective_temperature) or 0 -- костёр будет влиять именно на накопление замерзания, а не только на показания
 
     if temperature <= threshold then
         -- На пороге экипировки: 1% в минуту.
@@ -279,6 +369,8 @@ local function update_freezing(delta)
         -- Выше порога персонаж постепенно оттаивает.
         freeze_percent = freeze_percent - THAW_PER_MINUTE * seconds / 60
     end
+
+
 
     if freeze_percent < 0 then
         freeze_percent = 0
@@ -376,7 +468,7 @@ function temperature_system.load(packet)
     freeze_hud_timer = 0
 end
 
-function temperature_system.on_item_use(item)
+function temperature_system.on_item_use(item) -- не доделано
     if not item then
         return
     end
