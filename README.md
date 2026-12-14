@@ -1,2 +1,2 @@
-# winter_mod_ixray
+# Winter Mod IX-RAY
 База для зимних модов
